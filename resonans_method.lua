@@ -1,17 +1,20 @@
 --[[
-    RESONANS METHOD — Blade Ball script
-    Меню: F4    Auto Parry / Spam / Ability / Ball ESP / Anti-Void / Anti-AFK
-    Меню: 620x500, градиент-шапка с котом, лес на фоне, тумблеры-пилюли,
-    квадратики выбора цвета в VISUAL, цвета применяются каждый кадр.
+    RESONANS METHOD — Blade Ball
+    Меню: F4 | Auto Parry / Spam / Ability / Ball ESP / Anti-Void / Anti-AFK
+    Меню 620x500: градиент-шапка с котом, лес на фоне, тумблеры-пилюли,
+    квадратики цвета в VISUAL. Устойчиво к executor'ам без Drawing
+    (ESP переходит на BillboardGui), поиск мяча по имени + кэш.
 ]]
 
-local Players    = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UIS        = game:GetService("UserInputService")
-local VIM        = game:GetService("VirtualInputManager")
-local WS         = game:GetService("Workspace")
-local Tween      = game:GetService("TweenService")
-local VirtualUser= game:GetService("VirtualUser")
+local Players     = game:GetService("Players")
+local RunService  = game:GetService("RunService")
+local UIS         = game:GetService("UserInputService")
+local WS          = game:GetService("Workspace")
+local Tween       = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = WS.CurrentCamera
@@ -23,7 +26,7 @@ local cfg = {
         ForestId = 0,      -- ID картинки леса на Roblox (0 = тёмный фон)
     },
     Parry = {
-        Enabled  = true,
+        Enabled  = false,                      -- всё выключено при инжекте
         Reaction = 0.12,                       -- секунд до долёта: когда паррим
         Method   = "Key",                      -- Key | Mouse | Both
         Key      = Enum.KeyCode.F,
@@ -31,8 +34,8 @@ local cfg = {
     },
     Spam    = { Enabled = false, Distance = 15, Interval = 0.15 },
     Ability = { Enabled = false, Key = Enum.KeyCode.Q, Range = 40, Interval = 1.0 },
-    Visual  = { Highlight = true, Speed = true, Dist = true, ETA = true, Line = true, Target = true },
-    Colors  = {                                -- цвета визуалов (меняются из меню)
+    Visual  = { Highlight = false, Speed = false, Dist = false, ETA = false, Line = false, Target = false },
+    Colors  = {
         Line   = Color3.fromRGB(255, 255, 255),
         Speed  = Color3.fromRGB(255, 255, 255),
         Dist   = Color3.fromRGB(190, 190, 190),
@@ -40,10 +43,11 @@ local cfg = {
         Target = Color3.fromRGB(160, 160, 160),
         HLFill = Color3.fromRGB(255, 255, 255),
     },
-    Misc    = { AntiVoid = true, AntiAFK = true, Alert = true },
+    Misc    = { AntiVoid = false, AntiAFK = false, Alert = false },
 }
 
-local lastParry, lastAbility, lastSpam = 0, 0, 0
+local lastParry, lastAbility, lastSpam, lastAlert = 0, 0, 0, 0
+local parryCount = 0
 
 ------------------------------------------------------------
 -- ПАЛИТРА / ТВИНЫ / ХЕЛПЕРЫ
@@ -59,7 +63,6 @@ local PALETTE = {
 local C = {
     Shell   = Color3.fromRGB(10, 10, 10),
     Row     = Color3.fromRGB(14, 14, 14),
-    RowHover= Color3.fromRGB(24, 24, 24),
     Border  = Color3.fromRGB(43, 43, 43),
     SwOff   = Color3.fromRGB(58, 58, 58),
     SwKnob  = Color3.fromRGB(153, 153, 153),
@@ -93,16 +96,33 @@ end
 local function hrp() local c = char() return c and c:FindFirstChild("HumanoidRootPart") end
 
 ------------------------------------------------------------
--- МЯЧ / ПАРРИ
+-- МЯЧ: кэш + устойчивый поиск (Part ИЛИ Model, глубокий обход)
 ------------------------------------------------------------
-local ballRef = nil
-local function findBall()
+local ballRef, lastScan = nil, 0
+
+local function resolveBall(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst end
+    if inst:IsA("Model") then
+        return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function findBall(now)
     if ballRef and ballRef.Parent then return ballRef end
     ballRef = nil
-    for _, o in ipairs(WS:GetChildren()) do
-        if o:IsA("BasePart") and o.Name:lower():find("ball") then
-            ballRef = o
-            return o
+    if now - lastScan < 0.4 then return nil end    -- не долбим GetDescendants каждый кадр
+    lastScan = now
+
+    for _, n in ipairs({ "Ball", "ball", "BLBall", "BladeBall" }) do
+        local r = resolveBall(WS:FindFirstChild(n))
+        if r then ballRef = r return r end
+    end
+    for _, o in ipairs(WS:GetDescendants()) do
+        if (o:IsA("BasePart") or o:IsA("Model")) and o.Name:lower():find("ball") then
+            local r = resolveBall(o)
+            if r and r:IsDescendantOf(WS) then ballRef = r return r end
         end
     end
     return nil
@@ -130,22 +150,70 @@ local function ballTarget(b)
     return nil
 end
 
+------------------------------------------------------------
+-- ВВОД ПАРРИ: VIM -> keypress/mouse1click (запасные пути)
+------------------------------------------------------------
+local inputMode = "—"                            -- какой способ ввода реально работает
+
+local function pressKey(kc)
+    -- 1) VirtualInputManager
+    if VIM then
+        local ok = pcall(function()
+            VIM:SendKeyEvent(true, kc, false, game)
+            VIM:SendKeyEvent(false, kc, false, game)
+        end)
+        if ok then inputMode = "vim" return true end
+    end
+    -- 2) нативный keypress/keyrelease (нужен код клавиши)
+    if keypress and keyrelease then
+        inputMode = "keypress"
+        task.spawn(function()
+            pcall(function()
+                keypress(kc.Value)
+                task.wait(0.05)
+                keyrelease(kc.Value)
+            end)
+        end)
+        return true
+    end
+    -- 3) последний запасной вариант — клик мышью (в Blade Ball паррит и он)
+    if mouse1click then
+        pcall(mouse1click)
+        inputMode = "mouse"
+        return true
+    end
+    inputMode = "нет"
+    return false
+end
+
 local function fireParry()
     local m = cfg.Parry.Method
+    parryCount = parryCount + 1
     if m == "Key" or m == "Both" then
-        VIM:SendKeyEvent(true, cfg.Parry.Key, false, game)
-        VIM:SendKeyEvent(false, cfg.Parry.Key, false, game)
+        pressKey(cfg.Parry.Key)
     end
-    if (m == "Mouse" or m == "Both") and mouse1click then
-        mouse1click()
+    if m == "Mouse" or m == "Both" then
+        if mouse1click then
+            pcall(mouse1click)
+        elseif VIM then
+            pcall(function()
+                VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+                VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+            end)
+        end
     end
-    if cfg.Misc.Alert then
-        local s = Instance.new("Sound")
-        s.SoundId = "rbxasset://sounds/electronicpingshort.wav"
-        s.Volume = 0.6
-        s.Parent = WS
-        s:Play()
-        game:GetService("Debris"):AddItem(s, 1)
+    if cfg.Misc.Alert and tick() - lastAlert > 0.4 then
+        lastAlert = tick()
+        task.spawn(function()
+            pcall(function()
+                local s = Instance.new("Sound")
+                s.SoundId = "rbxasset://sounds/electronicpingshort.wav"
+                s.Volume = 0.6
+                s.Parent = WS
+                s:Play()
+                game:GetService("Debris"):AddItem(s, 1)
+            end)
+        end)
     end
 end
 
@@ -159,18 +227,18 @@ local gui = new("ScreenGui", {
 
 local scale = new("UIScale", { Scale = 0.94 }, gui)
 
-local W, H = 620, 500                            -- корпус всегда одного размера
+local W, H = 620, 500
 local main = new("Frame", {
     Size = UDim2.new(0, W, 0, H),
     Position = UDim2.new(0.5, -W/2, 0.5, -H/2),
     BackgroundColor3 = C.Shell, BorderSizePixel = 0, Visible = false,
-    ClipsDescendants = true,                     -- срезает углы у содержимого
+    ClipsDescendants = true,
 }, gui)
 new("UIStroke", { Color = Color3.fromRGB(46, 46, 46), Thickness = 1 }, main)
 new("UICorner", { CornerRadius = UDim.new(0, 16) }, main)
 
 -- фон: лес на всё меню + затемнение
-local bgImg = new("ImageLabel", {
+new("ImageLabel", {
     Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
     Image = cfg.Menu.ForestId > 0 and ("rbxassetid://" .. cfg.Menu.ForestId) or "",
     ScaleType = Enum.ScaleType.Crop, ZIndex = 1,
@@ -206,26 +274,26 @@ if cfg.Menu.CatId > 0 then
         ScaleType = Enum.ScaleType.Fit,
     }, title)
 else
-    new("Frame", {                              -- заглушка вместо кота
+    new("Frame", {
         Size = UDim2.new(0, 32, 0, 32), Position = UDim2.new(0, 12, 0.5, -16),
         BackgroundColor3 = C.Black, ZIndex = 5,
     }, title)
 end
 
-new("TextLabel", {
+local titleText = new("TextLabel", {
     Size = UDim2.new(1, -150, 1, 0), Position = UDim2.new(0, 52, 0, 0),
     BackgroundTransparency = 1, Text = "RESONANS METHOD",
     TextColor3 = C.Black, Font = Enum.Font.GothamBlack, TextSize = 15,
     TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 5,
 }, title)
+new("UIStroke", { Color = Color3.fromRGB(119, 119, 119), Thickness = 1, Transparency = 0.4 }, titleText)
+
 new("TextLabel", {
     Size = UDim2.new(0, 44, 0, 18), Position = UDim2.new(1, -56, 0.5, -9),
     BackgroundTransparency = 1, Text = "BETA",
     TextColor3 = Color3.fromRGB(204, 204, 204), Font = Enum.Font.GothamBold,
     TextSize = 10, ZIndex = 5,
 }, title)
-new("UIStroke", { Color = Color3.fromRGB(119, 119, 119), Thickness = 1 },
-    title:FindFirstChild("TextLabel"))
 
 -- вкладки
 local tabs, pages = {}, {}
@@ -266,12 +334,12 @@ for i, name in ipairs(tabNames) do
     end)
 
     t.MouseButton1Click:Connect(function()
-        for j, p in ipairs(pages) do
+        for j, pg in ipairs(pages) do
             local on = (j == i)
-            p.Visible = on
+            pg.Visible = on
             if on then
-                p.Position = UDim2.new(0, 8, 0, 96)
-                tween(p, { Position = UDim2.new(0, 8, 0, 88) }, 0.22, Enum.EasingStyle.Back)
+                pg.Position = UDim2.new(0, 8, 0, 96)
+                tween(pg, { Position = UDim2.new(0, 8, 0, 88) }, 0.22, Enum.EasingStyle.Back)
             end
         end
         for j, tb in ipairs(tabs) do
@@ -358,7 +426,7 @@ local function toggle(page, label, get, set, colorKey)
         ZIndex = 5,
     }, row)
 
-    if colorKey then                             -- квадратик перед тумблером
+    if colorKey then
         local sq = new("TextButton", {
             Size = UDim2.new(0, 18, 0, 18), Position = UDim2.new(1, -74, 0.5, -9),
             BackgroundColor3 = cfg.Colors[colorKey], Text = "",
@@ -375,13 +443,13 @@ local function toggle(page, label, get, set, colorKey)
         BackgroundColor3 = get() and C.On or C.SwOff,
         Text = "", BorderSizePixel = 0, AutoButtonColor = false, ZIndex = 5,
     }, row)
-    new("UICorner", { CornerRadius = UDim.new(1, 0) }, sw)      -- пилюля
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, sw)
     local knob = new("Frame", {
         Size = UDim2.new(0, 14, 0, 14),
         Position = get() and UDim2.new(0, 23, 0, 1) or UDim2.new(0, 1, 0, 1),
         BackgroundColor3 = get() and C.Black or C.SwKnob, ZIndex = 6,
     }, sw)
-    new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)    -- кружок
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
     new("UIStroke", { Color = get() and C.White or Color3.fromRGB(85, 85, 85), Thickness = 1 }, knob)
 
     local function render(anim)
@@ -499,12 +567,24 @@ local function cycleButton(page, label, get, set, values)
     new("UICorner", { CornerRadius = UDim.new(0, 4) }, btn)
     new("UIStroke", { Color = C.White, Thickness = 1 }, btn)
 
-    btn.MouseButton1Click:Connect(function()
-        local i = (table.find(values, get()) or 0) % #values + 1
-        set(values[i])
-        btn.Text = values[i]:upper()
-        tween(btn, { BackgroundColor3 = C.White }, 0)
+    local lastFire = 0
+    local function fire()
+        local now = tick()
+        if now - lastFire < 0.2 then return end     -- защита от двойного срабатывания
+        lastFire = now
+        local idx = 0
+        for i, v in ipairs(values) do
+            if v == get() then idx = i break end
+        end
+        local nv = values[idx % #values + 1]
+        set(nv)
+        btn.Text = nv:upper()
+        tween(btn, { BackgroundColor3 = C.White }, 0.05)
         tween(btn, { BackgroundColor3 = C.On }, 0.25, Enum.EasingStyle.Back)
+    end
+    btn.MouseButton1Click:Connect(fire)
+    btn.InputBegan:Connect(function(input)          -- запасной отклик по нажатию
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then fire() end
     end)
 end
 
@@ -532,7 +612,7 @@ section(p, "Ability")
 toggle(p, "Auto Ability", function() return cfg.Ability.Enabled end,
     function(v) cfg.Ability.Enabled = v end)
 
--- --- VISUAL (каждая строка с квадратиком цвета) ---
+-- --- VISUAL ---
 p = pages[2]
 section(p, "Ball ESP")
 toggle(p, "Highlight", function() return cfg.Visual.Highlight end,
@@ -565,18 +645,30 @@ new("TextLabel", {
     ZIndex = 5,
 }, pages[3])
 
--- перетаскивание за шапку
+-- статус-строка: мяч / ESP / счётчик парри (диагностика прямо в меню)
+local statusLbl = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1,
+    Text = "status: ожидание...", TextColor3 = Color3.fromRGB(160, 160, 160),
+    Font = Enum.Font.Gotham, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+    LayoutOrder = nextOrder(pages[3]), ZIndex = 5,
+}, pages[3])
+
+-- перетаскивание за шапку (пиксельные дельты — раньше падало с ошибкой)
 do
-    local dragging, offset
+    local dragging, startMouse, startPos = false, nil, nil
     title.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging = true
-            offset = input.Position - main.Position
+            startMouse = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = main.Position
         end
     end)
     UIS.InputChanged:Connect(function(input)
         if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-            main.Position = UDim2.new(0, input.Position.X - offset.X, 0, input.Position.Y - offset.Y)
+            main.Position = UDim2.new(
+                0, startPos.X.Offset + (input.Position.X - startMouse.X),
+                0, startPos.Y.Offset + (input.Position.Y - startMouse.Y))
         end
     end)
     UIS.InputEnded:Connect(function(input)
@@ -584,8 +676,10 @@ do
     end)
 end
 
--- открытие/закрытие: поп + фейд (размер корпуса не меняется)
+-- открытие/закрытие: защита от гонки при быстром F4
+local menuOpen = false
 local function setMenu(open)
+    menuOpen = open
     main.Visible = true
     if open then
         scale.Scale = 0.94
@@ -593,39 +687,75 @@ local function setMenu(open)
         main.BackgroundTransparency = 0.35
         tween(main, { BackgroundTransparency = 0 }, 0.2)
     else
-        local t = tween(scale, { Scale = 0.95 }, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-        t.Completed:Connect(function()
-            if open then return end
-            main.Visible = false
-        end)
+        tween(scale, { Scale = 0.95 }, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
         tween(main, { BackgroundTransparency = 0.4 }, 0.15)
+        task.delay(0.17, function()
+            if not menuOpen then main.Visible = false end
+        end)
     end
 end
 
 UIS.InputBegan:Connect(function(input, gpe)
     if not gpe and input.KeyCode == cfg.Menu.Key then
-        setMenu(not main.Visible)
+        setMenu(not menuOpen)
     end
 end)
 
 ------------------------------------------------------------
--- ОВЕРЛЕЙ (Drawing)
+-- ESP: Drawing (если executor поддерживает) иначе BillboardGui
 ------------------------------------------------------------
-local draw = {
-    line = Drawing.new("Line"),
-    speed = Drawing.new("Text"),
-    dist  = Drawing.new("Text"),
-    eta   = Drawing.new("Text"),
-    tgt   = Drawing.new("Text"),
-}
-for _, d in pairs(draw) do
-    d.Outline = true
-    d.Font = 2
-    d.Visible = false
-end
-draw.line.Thickness = 2
-draw.speed.Size, draw.dist.Size, draw.eta.Size, draw.tgt.Size = 16, 14, 13, 13
+local hasDrawing, draw = pcall(function()
+    local d = {
+        line  = Drawing.new("Line"),
+        speed = Drawing.new("Text"),
+        dist  = Drawing.new("Text"),
+        eta   = Drawing.new("Text"),
+        tgt   = Drawing.new("Text"),
+    }
+    for _, v in pairs(d) do
+        v.Outline = true
+        v.Font = 2
+        v.Visible = false
+    end
+    d.line.Thickness = 2
+    d.speed.Size, d.dist.Size, d.eta.Size, d.tgt.Size = 16, 14, 13, 13
+    return d
+end)
+if not hasDrawing then draw = nil end
+local espMode = draw and "drawing" or "billboard"
 
+-- запасной ESP: подписи прямо на мяче (работает везде)
+local bb = nil
+local function ensureBB(b)
+    if bb and bb.gui.Parent == b then return bb end
+    if bb then pcall(function() bb.gui:Destroy() end) end
+    local g = Instance.new("BillboardGui")
+    g.Name = "ResonansESP"
+    g.Size = UDim2.new(0, 170, 0, 64)
+    g.StudsOffset = Vector3.new(0, 3, 0)
+    g.AlwaysOnTop = true
+    g.MaxDistance = 500
+    local t = { gui = g }
+    local names = { "speed", "dist", "eta", "tgt" }
+    local ys = { 0, 16, 32, 48 }
+    for i, n in ipairs(names) do
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, 0, 0, 15)
+        l.Position = UDim2.new(0, 0, 0, ys[i])
+        l.BackgroundTransparency = 1
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 13
+        l.TextStrokeColor3 = Color3.new(0, 0, 0)
+        l.TextStrokeTransparency = 0.25
+        l.Parent = g
+        t[n] = l
+    end
+    g.Parent = b
+    bb = t
+    return t
+end
+
+-- хайлайт
 local hl = nil
 local function updateHighlight(b)
     if cfg.Visual.Highlight and b then
@@ -646,30 +776,48 @@ local function updateHighlight(b)
 end
 
 ------------------------------------------------------------
--- ЦИКЛ
+-- ANTI-AFK
 ------------------------------------------------------------
-VirtualUser = VirtualUser
 LocalPlayer.Idled:Connect(function()
     if not cfg.Misc.AntiAFK then return end
-    VirtualUser:Button2Down(Vector2.new(0, 0), Camera.CFrame)
-    task.wait(1)
-    VirtualUser:Button2Up(Vector2.new(0, 0), Camera.CFrame)
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
 end)
+
+------------------------------------------------------------
+-- ЦИКЛ
+------------------------------------------------------------
+local lastStatus = 0
 
 RunService.RenderStepped:Connect(function()
     local now = tick()
-    local b = findBall()
+    Camera = Camera or WS.CurrentCamera
+    local b = findBall(now)
     local myHrp = hrp()
 
     -- анти-void
     if cfg.Misc.AntiVoid and myHrp and myHrp.Position.Y < -120 then
-        local spawn = WS:FindFirstChildOfClass("SpawnLocation")
-        if spawn then myHrp.CFrame = spawn.CFrame + Vector3.new(0, 5, 0) end
+        local sp = WS:FindFirstChildOfClass("SpawnLocation")
+        if sp then
+            myHrp.CFrame = sp.CFrame + Vector3.new(0, 5, 0)
+        else
+            myHrp.CFrame = CFrame.new(0, 60, 0)
+        end
     end
 
-    if not (b and myHrp) then
+    -- статус в меню (MISC)
+    if statusLbl and now - lastStatus > 0.3 then
+        lastStatus = now
+        statusLbl.Text = string.format("ball: %s | esp: %s | input: %s | parry: %d",
+            b and b.Name or "НЕ НАЙДЕН", espMode, inputMode, parryCount)
+    end
+
+    if not (b and myHrp and Camera) then
+        if draw then for _, d in pairs(draw) do d.Visible = false end end
+        if bb then pcall(function() bb.gui:Destroy() end) bb = nil end
         updateHighlight(nil)
-        for _, d in pairs(draw) do d.Visible = false end
         return
     end
 
@@ -678,12 +826,15 @@ RunService.RenderStepped:Connect(function()
     local dist = (b.Position - myHrp.Position).Magnitude
     local eta = (v > 1) and (dist / v) or 999
     local vel = b.AssemblyLinearVelocity
-    local incoming = vel.Magnitude > 1 and (myHrp.Position - b.Position).Unit:Dot(vel.Unit) > 0.55
+    local incoming = vel.Magnitude > 1
+        and (myHrp.Position - b.Position).Unit:Dot(vel.Unit) > 0.55
 
     updateHighlight(b)
 
-    -- авто-парри
-    if cfg.Parry.Enabled and incoming and eta <= cfg.Parry.Reaction and eta > 0.01
+    -- авто-парри: ETA либо близкая дистанция (запасной вариант)
+    if cfg.Parry.Enabled and incoming
+        and (eta <= cfg.Parry.Reaction or dist < 6)
+        and eta > 0.01
         and now - lastParry >= cfg.Parry.Cooldown then
         lastParry = now
         fireParry()
@@ -700,44 +851,64 @@ RunService.RenderStepped:Connect(function()
     if cfg.Ability.Enabled and incoming and dist <= cfg.Ability.Range
         and now - lastAbility >= cfg.Ability.Interval then
         lastAbility = now
-        VIM:SendKeyEvent(true, cfg.Ability.Key, false, game)
-        VIM:SendKeyEvent(false, cfg.Ability.Key, false, game)
+        pressKey(cfg.Ability.Key)
     end
 
-    -- цвета визуалов — каждый кадр
-    draw.line.Color   = cfg.Colors.Line
-    draw.speed.Color  = cfg.Colors.Speed
-    draw.dist.Color   = cfg.Colors.Dist
-    draw.eta.Color    = cfg.Colors.ETA
-    draw.tgt.Color    = cfg.Colors.Target
-
-    -- оверлей
     local sp, on = Camera:WorldToViewportPoint(b.Position)
     local vis = on and sp.Z > 0
-    draw.line.Visible = cfg.Visual.Line and vis
-    draw.speed.Visible = cfg.Visual.Speed and vis
-    draw.dist.Visible = cfg.Visual.Dist and vis
-    draw.eta.Visible = cfg.Visual.ETA and vis
-    draw.tgt.Visible = cfg.Visual.Target and vis
 
-    if vis then
-        local c = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
-        local p2 = Vector2.new(sp.X, sp.Y)
-        draw.line.From, draw.line.To = c, p2
+    if draw then
+        -- цвета — каждый кадр
+        draw.line.Color   = cfg.Colors.Line
+        draw.speed.Color  = cfg.Colors.Speed
+        draw.dist.Color   = cfg.Colors.Dist
+        draw.eta.Color    = cfg.Colors.ETA
+        draw.tgt.Color    = cfg.Colors.Target
 
-        draw.speed.Text = string.format("%.1f studs/s", v)
-        draw.speed.Position = Vector2.new(p2.X - draw.speed.Size.X / 2, p2.Y - 44)
+        draw.line.Visible = cfg.Visual.Line and vis
+        draw.speed.Visible = cfg.Visual.Speed and vis
+        draw.dist.Visible = cfg.Visual.Dist and vis
+        draw.eta.Visible = cfg.Visual.ETA and vis
+        draw.tgt.Visible = cfg.Visual.Target and vis
 
-        draw.dist.Text = string.format("%.0fm", dist)
-        draw.dist.Position = Vector2.new(p2.X - draw.dist.Size.X / 2, p2.Y - 28)
+        if vis then
+            local c = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+            local p2 = Vector2.new(sp.X, sp.Y)
+            draw.line.From, draw.line.To = c, p2
 
-        draw.eta.Text = string.format("%.2fs", math.min(eta, 9.99))
-        draw.eta.Position = Vector2.new(p2.X - draw.eta.Size.X / 2, p2.Y + 14)
+            draw.speed.Text = string.format("%.1f studs/s", v)
+            draw.speed.Position = Vector2.new(p2.X - draw.speed.Size.X / 2, p2.Y - 44)
+
+            draw.dist.Text = string.format("%.0fm", dist)
+            draw.dist.Position = Vector2.new(p2.X - draw.dist.Size.X / 2, p2.Y - 28)
+
+            draw.eta.Text = string.format("%.2fs", math.min(eta, 9.99))
+            draw.eta.Position = Vector2.new(p2.X - draw.eta.Size.X / 2, p2.Y + 14)
+
+            local t = ballTarget(b)
+            draw.tgt.Text = t and ("-> " .. t) or ""
+            draw.tgt.Position = Vector2.new(p2.X - draw.tgt.Size.X / 2, p2.Y + 30)
+        end
+    else
+        -- запасной ESP на мяче
+        local e = ensureBB(b)
+        e.speed.Visible = cfg.Visual.Speed
+        e.speed.Text = string.format("%.1f studs/s", v)
+        e.speed.TextColor3 = cfg.Colors.Speed
+
+        e.dist.Visible = cfg.Visual.Dist
+        e.dist.Text = string.format("%.0fm", dist)
+        e.dist.TextColor3 = cfg.Colors.Dist
+
+        e.eta.Visible = cfg.Visual.ETA
+        e.eta.Text = string.format("%.2fs", math.min(eta, 9.99))
+        e.eta.TextColor3 = cfg.Colors.ETA
 
         local t = ballTarget(b)
-        draw.tgt.Text = t and ("-> " .. t) or ""
-        draw.tgt.Position = Vector2.new(p2.X - draw.tgt.Size.X / 2, p2.Y + 30)
+        e.tgt.Visible = cfg.Visual.Target and t ~= nil
+        e.tgt.Text = t and ("-> " .. t) or ""
+        e.tgt.TextColor3 = cfg.Colors.Target
     end
 end)
 
-print("[Resonans Method] loaded — F4")
+print("[Resonans Method] loaded — F4 | esp: " .. espMode)
